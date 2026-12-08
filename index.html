@@ -4064,6 +4064,20 @@
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     });
+
+    // La page s'affiche depuis le cache, donc une nouvelle version arrive
+    // pendant qu'on la regarde. Le service worker nous le dit ; on recharge
+    // seulement si rien n'est en cours, jamais au milieu d'une saisie. Sinon
+    // elle sera là à la prochaine ouverture, sans rien interrompre.
+    let majFaite = false;
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if(majFaite || !e.data || e.data.type !== 'maj') return;
+      majFaite = true;
+      if(anyOverlayOpen() || levelScreen.classList.contains('open') || planOpen || onNewPage) return;
+      const actif = document.activeElement;
+      if(actif && (actif.tagName === 'INPUT' || actif.tagName === 'TEXTAREA')) return;
+      location.reload();
+    });
   }
 
   /* ================= Démarrage ================= */
