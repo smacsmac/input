@@ -34,19 +34,101 @@ aucune dépendance, qui fait deux choses et pas une de plus.
    à l'œil nu, avec une copie datée à chaque écriture différente de la
    précédente (`input-copies/`, les trente dernières).
 
-**L'application ne lui demande jamais la permission d'exister.** Sans
-adresse de serveur, ou hors de la maison, elle se comporte exactement comme
-avant : les données vivent dans le navigateur, et c'est ce qui lui permet de
-marcher dans l'autobus. Le réglage est dans « Réglages de l'appli → Serveur
-du PC » ; laissé vide, il n'y a pas de serveur.
+**L'application ne lui demande jamais la permission d'exister.** Hors de
+la maison, ou ouverte ailleurs que chez lui sans adresse écrite, elle se
+comporte exactement comme avant : les données vivent dans le navigateur, et
+c'est ce qui lui permet de marcher dans l'autobus.
 
-**La synchro ne décide rien.** Elle prend ce que le PC a, le passe par
-`mergeLanguages()` — la fonction qui servait déjà à restaurer une sauvegarde :
-jour par jour, la valeur la plus haute, jamais de perte — puis renvoie le
-résultat. Il n'y a donc **aucun** « qui gagne » à départager, aucun
-horodatage à comparer, et deux appareils qui se rencontrent finissent
-identiques quel que soit l'ordre. `tests/test-serveur.mjs` éprouve exactement
-ce cas, avec deux vrais navigateurs.
+### 0.1 Servie par le PC, elle s'y synchronise toute seule
+
+Au démarrage, l'appli demande `health` à **sa propre adresse**. Si c'est
+`input-sync.mjs` qui répond (`"app":"suivi-input"`), il devient son serveur,
+sans rien écrire dans les réglages — c'est le cas du téléphone sur
+`https://<ip>:8793` et de la grande boîte du hub. Une adresse écrite dans
+« Réglages de l'appli → Serveur du PC » passe toujours devant : c'est ce que
+fait la copie de GitHub Pages.
+
+La synchro part :
+
+| Quand | Quoi |
+|---|---|
+| à l'ouverture | synchro complète |
+| retour au premier plan, `focus`, `pageshow`, ou le hub qui remontre sa grande boîte (`hub:visibilite`) | coup d'œil |
+| toutes les 20 s, appli visible | coup d'œil |
+| 2,5 s après une modification | synchro complète |
+| en quittant l'appli, s'il reste une modification à envoyer | synchro complète, tout de suite |
+
+Le **coup d'œil** demande `health`, qui donne la date du fichier du PC
+(`maj`) : la synchro complète ne part que si elle a changé, ou s'il y a du
+neuf ici. Rien n'arrive au milieu d'une saisie (une fenêtre ouverte, un champ
+qui a le curseur) : ça attend quelques secondes.
+
+### 0.2 Chaque chose porte sa date
+
+La première synchro gardait, jour par jour, la valeur la plus haute : rien
+ne se perdait, mais rien ne se corrigeait — 300 minutes tapées pour 30
+revenaient de l'autre appareil à chaque fois, et une langue supprimée
+ressuscitait. Désormais :
+
+| Champ | Ce qu'il date |
+|---|---|
+| `at` (par langue) | les réglages : nom, drapeau, échelle, couleur, heures d'avant, objectif, allure |
+| `sessionsAt[jour]` | les minutes de ce jour — remis à zéro compris |
+| `notesAt[niveau]` | la note de ce niveau |
+| `supprimees[id]` (à côté de `languages`) | la suppression d'une langue |
+
+Les dates ne sont posées par personne à la main : à chaque enregistrement,
+`estampille()` compare l'état à la dernière photo et date ce qui a changé.
+La fusion (`fusionne`) garde, chose par chose, **le plus récent** ; à date
+égale — en particulier les données d'avant, qui n'en ont pas —, la valeur
+la plus haute pour un jour, et le PC pour les réglages. Une langue supprimée
+ne revient pas, sauf si on y a touché ailleurs APRÈS. L'ordre des langues
+est celui du PC, puis ce qu'il ne connaît pas encore : tous les appareils
+finissent identiques.
+
+Le **coréen d'office** d'un appareil neuf est marqué `brouillon` : ses
+réglages cèdent devant ceux d'une vraie langue, et tant qu'il est vide, il
+s'efface dès qu'une vraie langue existe — d'ici ou du PC.
+
+Deux onglets de la même adresse (la grande boîte du hub et un onglet de
+Chrome) partagent un seul stockage : l'événement `storage` fusionne ce que
+l'autre écrit, avec les mêmes dates, au lieu que le dernier qui enregistre
+efface l'autre.
+
+`mergeLanguages()` (la plus haute, jour par jour) reste celle de « Restaurer
+une sauvegarde → Fusionner » ; ce qu'elle change est daté au premier
+enregistrement, et part donc partout.
+
+### 0.3 Ce que le serveur fait de plus — sans rien décider
+
+- **Il ouvre ses réponses aux autres pages** : `Access-Control-Allow-Origin: *`,
+  `OPTIONS` → 204, et `Access-Control-Allow-Private-Network: true` (Chrome le
+  demande avant qu'une page d'Internet parle à une adresse de la maison).
+  Sans eux, le hub qui sondait `/health` recevait la réponse sans pouvoir la
+  lire, et annonçait un certificat jamais accepté.
+- **Chacun son tour** : l'appli envoie avec son `PUT` la date (`base`) de la
+  version qu'elle a lue. Si quelqu'un a écrit entre-temps → `409`, et l'appli
+  relit, refusionne, renvoie (quatre essais). Un `PUT` sans `base` (un
+  appareil d'avant) passe comme avant. Les écritures passent une par une.
+- **Il garde les suppressions** (`supprimees`), en prenant pour chaque langue
+  la date la plus récente qu'on lui a dite : un appareil d'avant ne peut pas
+  les effacer en envoyant sa liste.
+- Il compare en **forme canonique** (clés triées) : deux appareils qui rangent
+  leurs jours dans un ordre différent ne réécrivent pas le fichier pour rien.
+
+### 0.4 Le service worker ne garde plus les réponses du PC
+
+Il ne sert depuis son cache que les fichiers de `ASSETS`. Il gardait aussi
+`donnees` et `health`, et l'appli relisait sans fin la première réponse : elle
+ne voyait jamais ce que l'autre appareil envoyait, et ses envois étaient
+refusés. Le cache s'appelle `suivi-input-v3` : changer de nom purge ces
+vieilles copies à l'activation.
+
+`tests/test-serveur.mjs` éprouve tout cela avec de vrais navigateurs : un
+appareil neuf qui reçoit tout sans rien régler, une correction de 40 à 15
+qui passe, ce qu'on note sur l'un qui arrive sur l'autre sans rien toucher,
+une langue supprimée qui ne revient pas, deux onglets, le coréen d'office
+face à une langue nommée autrement, et l'appli entière sans PC.
 
 > **Le §8.1 reste le point le plus important — et le serveur ne le règle
 > pas : il le déclenche.** Servie depuis le PC, l'application est sur une
@@ -211,16 +293,19 @@ Il n'y a **aucune route dynamique, aucune API** : seulement des fichiers.
 ### Service worker
 
 Fichier `sw.js`, enregistré au chargement de la page et **uniquement en
-http(s)** (`index.html:3933-3935`). Nom du cache : `suivi-input-v1`
-(`sw.js:2`).
+http(s)**. Nom du cache : `suivi-input-v3` (voir §0.4 : v1 puis v2 sont
+périmés).
 
 **Mis en cache** (`sw.js:3`) : `./`, `./index.html`, `./manifest.webmanifest`,
 `./icon-192.png`, `./icon-512.png`.
 
 **Stratégies :**
-- navigation (la page elle-même) : **réseau d'abord**, copie en cache à chaque
-  réussite, repli sur le cache hors ligne (`sw.js:22-33`) ;
-- le reste : **cache d'abord**, réseau ensuite (`sw.js:36-44`).
+- navigation (la page elle-même) : **cache d'abord**, la nouvelle version
+  cherchée en parallèle et rangée pour la fois suivante — la page est avertie
+  si elle a changé ;
+- les fichiers de `ASSETS` : **cache d'abord**, réseau ensuite ;
+- tout le reste — `donnees`, `health`, Google Fonts — : **le réseau, sans
+  copie** (§0.4).
 
 **Jamais mis en cache :**
 - toute requête qui n'est pas un `GET` (`sw.js:19` : la fonction sort sans
@@ -342,11 +427,9 @@ l'adresse que l'utilisateur utilise déjà** (§3), pas une adresse locale
 **2. Un service worker déjà installé sur une origine locale.**
 Si le hub sert l'application sur un port de `localhost` qu'un autre projet a
 utilisé, un service worker enregistré par cet autre projet peut encore répondre
-pour cette origine. Par ailleurs le nom du cache est écrit en dur,
-`suivi-input-v1` (`sw.js:2`), et n'a jamais été incrémenté : `activate` ne
-supprime que les caches **portant un autre nom** (`sw.js:12`), donc un futur
-changement de la liste des fichiers ne purgera pas les anciennes entrées. Un
-hub qui épingle l'application sur un port local hérite de ce comportement.
+pour cette origine. Par ailleurs `activate` ne supprime que les caches
+**portant un autre nom** : un changement de la liste des fichiers doit donc
+s'accompagner d'un nouveau nom (c'est ce qui a été fait pour `v3`).
 
 **3. Ouvrir le fichier directement.**
 Double-cliquer `index.html` ouvre une `file://` : pas de service worker

@@ -60,6 +60,22 @@ const SERVIS = new Map([
   ['/icon-512.png',          ['icon-512.png',          'image/png']],
 ]);
 
+// LES AUTRES PAGES PEUVENT LIRE. Le hub sonde /health depuis sa propre
+// adresse, et la copie de GitHub Pages parle au PC depuis la sienne : sans
+// ces en-têtes, le navigateur reçoit la réponse et refuse de la montrer —
+// le hub concluait alors à un certificat jamais accepté, et l'accepter
+// dix fois n'y changeait rien. `Private-Network` : Chrome demande, avant
+// qu'une page d'Internet parle à une adresse de la maison, que celle-ci
+// le permette. Les données restent sur le réseau de la maison ; ce qui
+// peut les lire, c'est ce qui y est déjà.
+const OUVERT = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, PUT, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type',
+  'access-control-allow-private-network': 'true',
+  'access-control-max-age': '600',
+};
+
 const json = (res, code, obj) => {
   const corps = JSON.stringify(obj);
   res.writeHead(code, { 'content-type':'application/json; charset=utf-8',
@@ -73,14 +89,45 @@ const json = (res, code, obj) => {
 // différente de la précédente. Le même choix que noter, pour la même
 // raison : le jour où quelque chose tourne mal, on veut pouvoir ouvrir le
 // fichier d'avant dans un éditeur de texte, pas réparer une base.
-const VIDE = { app:'suivi-input', version:2, maj:0, languages:[] };
+const VIDE = { app:'suivi-input', version:2, maj:0, languages:[], supprimees:{} };
+
+// Une écriture stable : mêmes données, même texte, quel que soit l'ordre
+// dans lequel les clés sont arrivées. Deux appareils rangent les jours
+// d'une langue dans des ordres différents ; comparés tels quels, ils
+// paraîtraient toujours différents, et chaque synchro réécrirait le
+// fichier — une copie de plus, et un « du neuf » qui réveille l'autre
+// appareil, qui renvoie à son tour... Comparer la forme canonique coupe
+// court à ce ping-pong.
+function canon(x){
+  if(Array.isArray(x)) return '[' + x.map(canon).join(',') + ']';
+  if(x && typeof x === 'object')
+    return '{' + Object.keys(x).sort().map(k => JSON.stringify(k) + ':' + canon(x[k])).join(',') + '}';
+  return JSON.stringify(x === undefined ? null : x);
+}
+
+// Les langues supprimées, et quand : l'appli en a besoin pour qu'une
+// suppression faite sur un appareil ne revienne pas par l'autre. Le
+// serveur ne décide toujours rien — il garde, pour chaque langue, la date
+// la plus récente qu'on lui a dite. Un appareil d'avant, qui ne connaît
+// pas cette liste, ne peut donc pas l'effacer en envoyant la sienne.
+function unionSupprimees(a, b){
+  const out = {};
+  for(const src of [a, b]){
+    if(!src || typeof src !== 'object') continue;
+    for(const [id, t] of Object.entries(src)){
+      const n = Number(t);
+      if(id && Number.isFinite(n) && n > 0 && !(out[id] >= n)) out[id] = n;
+    }
+  }
+  return out;
+}
 
 async function litDonnees(){
   try{
     const brut = await readFile(DONNEES, 'utf8');
     const d = JSON.parse(brut);
     if(!d || typeof d !== 'object' || !Array.isArray(d.languages)) return { ...VIDE };
-    return { ...VIDE, ...d, languages: d.languages };
+    return { ...VIDE, ...d, languages: d.languages, supprimees: unionSupprimees(d.supprimees) };
   }catch(err){
     if(err.code !== 'ENOENT') console.warn('  ! données illisibles :', err.message);
     return { ...VIDE };
@@ -101,11 +148,21 @@ async function copieAvant(){
 
 async function ecritDonnees(d){
   const avant = await litDonnees();
+  // CHACUN SON TOUR. L'appli envoie la date (`base`) de la version qu'elle
+  // a lue avant de fusionner. Si quelqu'un a écrit entre-temps, son envoi
+  // ne contient pas ce que l'autre vient d'apporter : on le refuse, et
+  // l'appli relit, refusionne et renvoie. Sans ça, deux appareils qui
+  // synchronisent au même instant pourraient s'effacer l'un l'autre. Un
+  // appareil d'avant, qui n'envoie pas de `base`, passe comme avant.
+  if(d.base != null && Number(d.base) !== Number(avant.maj || 0))
+    return { ...avant, change:false, conflit:true };
   const suite = { app:'suivi-input', version:2, maj: Date.now(),
-                  languages: d.languages };
+                  languages: d.languages,
+                  supprimees: unionSupprimees(avant.supprimees, d.supprimees) };
   // Écrire pour rien use le disque et noie les copies : si rien n'a changé,
   // on garde le fichier tel quel et on rend simplement sa date.
-  if(JSON.stringify(avant.languages) === JSON.stringify(suite.languages))
+  if(canon(avant.languages) === canon(suite.languages)
+     && canon(avant.supprimees) === canon(suite.supprimees))
     return { ...avant, change:false };
   await copieAvant();
   // Le fichier à côté puis renommé : une coupure de courant au mauvais
@@ -115,6 +172,15 @@ async function ecritDonnees(d){
   const { rename } = await import('node:fs/promises');
   await rename(tmp, DONNEES);
   return { ...suite, change:true };
+}
+
+// Une écriture à la fois : deux envois arrivés ensemble ne doivent pas
+// lire tous deux l'ancien fichier, puis écrire chacun le sien.
+let file = Promise.resolve();
+function ecritEnFile(d){
+  const p = file.then(() => ecritDonnees(d));
+  file = p.catch(() => {});
+  return p;
 }
 
 const compte = d => (d.languages || []).reduce((t, l) =>
@@ -176,6 +242,8 @@ function litCorps(req, max = 8 * 1024 * 1024){
 async function poigne(req, res){
   let p = '/';
   try{ p = new URL(req.url, 'http://x').pathname; }catch{}
+  for(const [k, v] of Object.entries(OUVERT)) res.setHeader(k, v);
+  if(req.method === 'OPTIONS'){ res.writeHead(204); return res.end(); }
 
   if(p === '/health'){
     const d = await litDonnees();
@@ -195,7 +263,10 @@ async function poigne(req, res){
       if(!recu || !Array.isArray(recu.languages))
         return json(res, 400, { ok:false, raison:'il manque « languages »' });
       try{
-        const d = await ecritDonnees(recu);
+        const d = await ecritEnFile(recu);
+        if(d.conflit)
+          return json(res, 409, { ok:false, conflit:true, maj:d.maj,
+                                  raison:'le fichier a changé entre-temps — relis-le' });
         if(d.change) console.log(`  ${new Date().toTimeString().slice(0,8)}  reçu `
           + `${d.languages.length} langue(s), ${compte(d)} jour(s)`);
         return json(res, 200, { ok:true, maj:d.maj, change:d.change, jours:compte(d) });

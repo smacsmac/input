@@ -1578,7 +1578,7 @@
          exemplaire unique qu'un nettoyage efface sans prévenir. -->
     <div class="app-section" id="srvSection">
       <span class="field-label">Serveur du PC</span>
-      <p class="field-hint">Une deuxième copie, dans un fichier sur le PC, qui se met à jour toute seule quand la maison est à portée. Laisse vide si tu n'en veux pas.</p>
+      <p class="field-hint" id="srvHint">Une deuxième copie, dans un fichier sur le PC, qui se met à jour toute seule quand la maison est à portée. Laisse vide si tu n'en veux pas.</p>
       <input type="text" id="srvUrl" inputmode="url" autocomplete="off" spellcheck="false"
              placeholder="https://192.168.50.184:8793">
       <button class="btn-secondary" id="srvBtn">Synchroniser maintenant</button>
@@ -1729,7 +1729,17 @@
       dailyGoalMinutes: Number(o.dailyGoalMinutes) > 0 ? Number(o.dailyGoalMinutes) : 0,
       sessions: (o.sessions && typeof o.sessions === 'object') ? o.sessions : {},
       paceMode: VALID_MODES.includes(o.paceMode) ? o.paceMode : '7d',
-      levelNotes: (o.levelNotes && typeof o.levelNotes === 'object') ? o.levelNotes : {}
+      levelNotes: (o.levelNotes && typeof o.levelNotes === 'object') ? o.levelNotes : {},
+      // Quand chaque chose a changé, pour la synchro : voir « Le serveur du
+      // PC ». `at` vaut pour les réglages (nom, couleur, objectif…),
+      // `sessionsAt` jour par jour, `notesAt` note par note. 0 : jamais
+      // touché depuis qu'on date — les données d'avant.
+      at: Number(o.at) > 0 ? Number(o.at) : 0,
+      sessionsAt: (o.sessionsAt && typeof o.sessionsAt === 'object') ? o.sessionsAt : {},
+      notesAt: (o.notesAt && typeof o.notesAt === 'object') ? o.notesAt : {},
+      // Le coréen posé d'office sur un appareil neuf, dont personne n'a
+      // encore choisi les réglages : il cède devant une vraie langue.
+      brouillon: o.brouillon === true
     };
   }
 
@@ -1743,14 +1753,15 @@
       if(raw){
         const p = JSON.parse(raw);
         let langs = Array.isArray(p.languages) ? p.languages.map(makeLang) : [];
-        if(!langs.length) langs = [makeKorean()];
+        if(!langs.length) langs = [makeKorean({ brouillon:true })];
         let idx = Number(p.activeIndex);
         if(!Number.isInteger(idx) || idx < 0 || idx >= langs.length) idx = 0;
         return {
           languages: langs,
           activeIndex: idx,
           lastExportAt: typeof p.lastExportAt === 'string' ? p.lastExportAt : '',
-          snoozeBackupUntil: typeof p.snoozeBackupUntil === 'string' ? p.snoozeBackupUntil : ''
+          snoozeBackupUntil: typeof p.snoozeBackupUntil === 'string' ? p.snoozeBackupUntil : '',
+          supprimees: (p.supprimees && typeof p.supprimees === 'object') ? p.supprimees : {}
         };
       }
       const legacy = localStorage.getItem(LEGACY_KEY);
@@ -1762,12 +1773,14 @@
           sessions: old.sessions,
           paceMode: old.paceMode || old.realPaceMode,
           levelNotes: old.levelNotes
-        })], activeIndex: 0 };
+        })], activeIndex: 0, supprimees: {} };
       }
     }catch(e){
       console.error('Erreur de lecture des données', e);
     }
-    return { languages: [makeKorean()], activeIndex: 0 };
+    // Un appareil neuf : un coréen vide pour avoir quelque chose à montrer,
+    // marqué comme tel — il cède la place aux langues du PC s'il y en a.
+    return { languages: [makeKorean({ brouillon:true })], activeIndex: 0, supprimees: {} };
   }
 
   let state = loadState();
@@ -1775,14 +1788,23 @@
   let activeIndex = 0;              // dernière langue consultée (cible des fenêtres)
   function activeLang(){ return state.languages[activeIndex]; }
 
-  function saveData(){
+  // Écrire dans le navigateur, sans rien dater : c'est aussi ce qu'on fait
+  // de ce qui arrive du PC, qui porte déjà ses dates.
+  function persiste(){
     try{
       state.activeIndex = activeIndex;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     }catch(e){
       console.error("Erreur d'enregistrement des données", e);
     }
-    srvBientot();
+  }
+  function saveData(){
+    // Ce qui a changé ici depuis la dernière fois reçoit la date de
+    // maintenant — et seulement ça. Changer de page enregistre aussi
+    // (la langue affichée) : rien n'est daté, rien ne part au PC.
+    const change = estampille();
+    persiste();
+    if(change) srvBientot();
   }
 
   /* ================= Le serveur du PC ================= */
@@ -1790,17 +1812,35 @@
   // l'appli se comporte exactement comme avant : les données vivent dans
   // le navigateur, et c'est ce qui lui permet de marcher dans l'autobus.
   // Le serveur n'est qu'un deuxième endroit où elles vivent aussi, dans un
-  // fichier qu'on peut copier et lire. Un localStorage de téléphone est un
-  // exemplaire unique qu'un nettoyage efface sans prévenir.
+  // fichier qu'on peut copier et lire — et le lieu de rendez-vous de tous
+  // les appareils : ce qu'on note sur le téléphone, le hub le voit, et
+  // l'inverse.
   //
-  // LA SYNCHRO NE DÉCIDE RIEN. Elle prend ce que le PC a, le passe par la
-  // MÊME fusion que « restaurer une sauvegarde » — jour par jour, la
-  // valeur la plus haute, jamais de perte — puis renvoie le résultat. Les
-  // deux côtés finissent identiques, et la question « qui gagne ? » ne se
-  // pose jamais.
+  // SERVIE PAR LE PC, ELLE LE SAIT. Ouverte depuis input-sync.mjs (le
+  // téléphone sur https://<ip>:8793, le hub dans sa grande boîte), l'appli
+  // demande `health` à sa propre adresse : si c'est bien son serveur qui
+  // répond, il devient son serveur, sans rien écrire dans les réglages. Une
+  // adresse écrite à la main passe toujours devant — c'est ce que fait la
+  // copie de GitHub Pages.
+  //
+  // CHAQUE CHOSE PORTE SA DATE. La première synchro gardait, jour par jour,
+  // la valeur la plus haute : rien ne se perdait, mais rien ne se corrigeait
+  // non plus — 300 minutes tapées pour 30 revenaient de l'autre appareil à
+  // chaque fois, et une langue supprimée ressuscitait. Désormais chaque jour,
+  // chaque note et les réglages de chaque langue retiennent quand ils ont
+  // changé ICI (`estampille`, à chaque enregistrement, en comparant avec la
+  // dernière photo), et la fusion garde le plus récent. Les données d'avant,
+  // qui n'ont pas de date, se fusionnent comme avant : la plus haute.
   const SRV_KEY = 'inputServeur';
-  let srvEnCours = false, srvT = null;
-  const srvAdresse = () => (localStorage.getItem(SRV_KEY) || '').trim().replace(/\/+$/, '');
+  const SRV_TIC = 20000;           // le coup d'œil au PC, appli au premier plan
+  const SRV_ATTENTE = 8000;        // hors de la maison, ne pas pendre une minute
+  let srvEnCours = false, srvEncore = false, srvT = null;
+  let srvSale = false;             // une modification d'ici n'est pas encore au PC
+  let srvMajVue = null;            // la date du fichier du PC, à la dernière synchro
+  let srvIci = '';                 // l'adresse de la page, si c'est son serveur
+  let srvGuetteA = 0;
+  const srvEcrite = () => (localStorage.getItem(SRV_KEY) || '').trim().replace(/\/+$/, '');
+  const srvAdresse = () => srvEcrite() || srvIci;
 
   function srvDit(t, ennui){
     const el = document.getElementById('srvLine');
@@ -1809,25 +1849,265 @@
     el.classList.toggle('warn', !!ennui);
   }
 
+  // Le texte des réglages suit : servie par le PC, il n'y a rien à écrire.
+  function srvMontreReglage(){
+    const hint = document.getElementById('srvHint');
+    const champ = document.getElementById('srvUrl');
+    if(!hint || !champ) return;
+    hint.textContent = srvIci
+      ? "Cette appli est servie par le PC : elle s'y synchronise toute seule — à l'ouverture, au retour et après chaque saisie. Rien à écrire ici, sauf pour viser un autre serveur."
+      : "Une deuxième copie, dans un fichier sur le PC, qui se met à jour toute seule quand la maison est à portée. Laisse vide si tu n'en veux pas.";
+    champ.placeholder = srvIci || 'https://192.168.50.184:8793';
+  }
+
+  async function srvDetecte(){
+    if(location.protocol.indexOf('http') !== 0) return;
+    try{
+      const r = await srvFetch(new URL('health', location.href).href);
+      if(!r.ok) return;
+      const h = await r.json();
+      if(h && h.app === 'suivi-input')
+        srvIci = new URL('.', location.href).href.replace(/\/+$/, '');
+    }catch(_){}
+    srvMontreReglage();
+  }
+
+  function srvFetch(url, options){
+    const stop = new AbortController();
+    const t = setTimeout(() => stop.abort(), SRV_ATTENTE);
+    return fetch(url, Object.assign({ cache:'no-store', signal:stop.signal }, options || {}))
+      .finally(() => clearTimeout(t));
+  }
+
+  // Une écriture stable, quel que soit l'ordre des clés : deux appareils
+  // rangent leurs jours dans des ordres différents, et sans ça ils se
+  // croiraient toujours différents — chacun renverrait sans fin au PC ce
+  // que l'autre vient d'y mettre.
+  function canon(x){
+    if(Array.isArray(x)) return '[' + x.map(canon).join(',') + ']';
+    if(x && typeof x === 'object')
+      return '{' + Object.keys(x).sort().map(k => JSON.stringify(k) + ':' + canon(x[k])).join(',') + '}';
+    return JSON.stringify(x === undefined ? null : x);
+  }
+  function unionSupprimees(a, b){
+    const out = {};
+    [a, b].forEach(src => {
+      if(!src || typeof src !== 'object') return;
+      Object.keys(src).forEach(id => {
+        const n = Number(src[id]);
+        if(id && n > 0 && !(out[id] >= n)) out[id] = n;
+      });
+    });
+    return out;
+  }
+  const donnees = () => ({ languages: state.languages, supprimees: state.supprimees || {} });
+  const donneesDe = recu => ({
+    languages: (Array.isArray(recu.languages) ? recu.languages : []).map(makeLang),
+    supprimees: unionSupprimees(recu.supprimees) });
+
+  /* ---- Ce qui a changé ici, et quand ---- */
+  // Les réglages d'une langue vont ensemble : une seule date pour eux.
+  const META = ['name', 'flag', 'scale', 'theme', 'baseMinutes', 'dailyGoalMinutes', 'paceMode'];
+  const metaDe = l => JSON.stringify(META.map(k => l[k]));
+  function photo(){
+    const out = {};
+    state.languages.forEach(l => {
+      out[l.id] = { meta: metaDe(l), s: Object.assign({}, l.sessions), n: Object.assign({}, l.levelNotes) };
+    });
+    return out;
+  }
+  let instantane = photo();
+
+  function estampille(){
+    const now = Date.now();
+    let change = false;
+    if(!state.supprimees || typeof state.supprimees !== 'object') state.supprimees = {};
+    const vues = new Set();
+    state.languages.forEach(l => {
+      vues.add(l.id);
+      const a = instantane[l.id];
+      if(!a){
+        // Neuve ici — créée, ou venue d'une sauvegarde : tout ce qu'elle
+        // porte est d'ici, et de maintenant.
+        l.at = now;
+        Object.keys(l.sessions).forEach(k => { l.sessionsAt[k] = now; });
+        Object.keys(l.levelNotes).forEach(k => { l.notesAt[k] = now; });
+        change = true;
+        return;
+      }
+      if(a.meta !== metaDe(l)){ l.at = now; l.brouillon = false; change = true; }
+      new Set([...Object.keys(a.s), ...Object.keys(l.sessions)]).forEach(k => {
+        if((Number(a.s[k]) || 0) !== (Number(l.sessions[k]) || 0)){ l.sessionsAt[k] = now; change = true; }
+      });
+      new Set([...Object.keys(a.n), ...Object.keys(l.levelNotes)]).forEach(k => {
+        if(String(a.n[k] || '') !== String(l.levelNotes[k] || '')){ l.notesAt[k] = now; change = true; }
+      });
+    });
+    Object.keys(instantane).forEach(id => {
+      if(!vues.has(id)){ state.supprimees[id] = now; change = true; }
+    });
+    if(change){
+      instantane = photo();
+      srvSale = true;
+    }
+    return change;
+  }
+
+  /* ---- Fusionner ce que le PC a ---- */
+  function derniere(l){
+    let t = Number(l.at) || 0;
+    Object.keys(l.sessionsAt || {}).forEach(k => { t = Math.max(t, Number(l.sessionsAt[k]) || 0); });
+    Object.keys(l.notesAt || {}).forEach(k => { t = Math.max(t, Number(l.notesAt[k]) || 0); });
+    return t;
+  }
+  // `ici` : la langue de cet appareil ; `la` : celle du PC. À date égale,
+  // c'est le PC qui l'emporte : il est le même pour tous, et c'est ce qui
+  // fait que deux appareils finissent IDENTIQUES au lieu de se renvoyer
+  // chacun sa version.
+  function fusionneLangue(ici, la){
+    const ta = Number(ici.at) || 0, tb = Number(la.at) || 0;
+    // Les réglages d'un brouillon — le coréen d'office d'un appareil neuf —
+    // n'ont été choisis par personne : ceux d'une vraie langue passent
+    // devant, quelles que soient les dates.
+    const gagne = ici.brouillon !== la.brouillon ? (ici.brouillon ? la : ici)
+                : ta > tb ? ici : la;
+    const o = { id: la.id, at: Math.max(ta, tb), brouillon: ici.brouillon && la.brouillon };
+    META.forEach(k => { o[k] = gagne[k]; });
+    if(ta === tb && ici.brouillon === la.brouillon)
+      o.baseMinutes = Math.max(Number(ici.baseMinutes) || 0, Number(la.baseMinutes) || 0);
+
+    const sessions = {}, sessionsAt = {};
+    [...new Set([...Object.keys(ici.sessions), ...Object.keys(la.sessions),
+                 ...Object.keys(ici.sessionsAt), ...Object.keys(la.sessionsAt)])].sort().forEach(k => {
+      const da = Number(ici.sessionsAt[k]) || 0, db = Number(la.sessionsAt[k]) || 0;
+      const a = Number(ici.sessions[k]) || 0, b = Number(la.sessions[k]) || 0;
+      // Même date (ou pas de date du tout, les données d'avant) : la plus
+      // haute, comme toujours. Sinon, la plus récente — y compris un jour
+      // remis à zéro, qui efface celui de l'autre côté.
+      const v = da === db ? Math.max(a, b) : (da > db ? a : b);
+      const t = Math.max(da, db);
+      if(v > 0) sessions[k] = v;
+      if(t > 0) sessionsAt[k] = t;
+    });
+
+    const levelNotes = {}, notesAt = {};
+    [...new Set([...Object.keys(ici.levelNotes), ...Object.keys(la.levelNotes),
+                 ...Object.keys(ici.notesAt), ...Object.keys(la.notesAt)])].sort().forEach(k => {
+      const da = Number(ici.notesAt[k]) || 0, db = Number(la.notesAt[k]) || 0;
+      const a = String(ici.levelNotes[k] || ''), b = String(la.levelNotes[k] || '');
+      const v = da === db ? (b.trim() ? b : a) : (da > db ? a : b);
+      const t = Math.max(da, db);
+      if(v) levelNotes[k] = v;
+      if(t > 0) notesAt[k] = t;
+    });
+
+    const l = makeLang(Object.assign(o, { sessions, sessionsAt, levelNotes, notesAt }));
+    l.totalMinutes = sumSessions(l);
+    return l;
+  }
+
+  function fusionne(recu){
+    const tomb = unionSupprimees(state.supprimees, recu.supprimees);
+    const la = donneesDe(recu).languages;
+    // UN APPAREIL NEUF n'a qu'un coréen vide, posé là pour que l'appli ait
+    // quelque chose à montrer. Dès qu'il y a une vraie langue quelque part,
+    // ce brouillon s'efface — d'ici comme du PC —, au lieu de se répandre
+    // chez tout le monde. S'il a reçu des minutes, il n'est plus vide : il
+    // reste.
+    const vide = l => l.brouillon && !Object.keys(l.sessions).length
+      && !Object.keys(l.levelNotes).some(k => String(l.levelNotes[k] || '').trim());
+    const ici = state.languages.slice();
+    const pris = new Set();
+    let out = [];
+    // L'ordre du PC d'abord, puis ce que lui ne connaît pas encore : tout le
+    // monde finit avec le même ordre.
+    la.forEach(r => {
+      const l = ici.find(x => !pris.has(x) && x.id === r.id)
+             || ici.find(x => !pris.has(x) && !la.some(y => y.id === x.id)
+                          && normalize(x.name) === normalize(r.name));
+      if(l) pris.add(l);
+      out.push(l ? fusionneLangue(l, r) : r);
+    });
+    ici.forEach(l => { if(!pris.has(l)) out.push(l); });
+    const pleines = out.filter(l => !vide(l));
+    if(pleines.length) out = pleines;
+    // Une langue supprimée quelque part ne revient pas — sauf si on y a
+    // touché ailleurs APRÈS : on n'efface pas ce qu'on vient d'écrire.
+    const vivantes = out.filter(l => !(tomb[l.id] >= derniere(l)));
+    state.languages = vivantes.length ? vivantes : out;
+    state.supprimees = tomb;
+  }
+
+  // Ce qui vient d'arriver se voit — sans perdre la page qu'on regardait.
+  function montreRecu(avant){
+    let i = state.languages.findIndex(l => l.id === avant.id);
+    if(i < 0) i = state.languages.findIndex(l => normalize(l.name) === normalize(avant.nom));
+    if(i < 0) i = Math.min(activeIndex, state.languages.length - 1);
+    activeIndex = Math.max(0, i);
+    const ids = state.languages.map(l => l.id).join(',');
+    if(ids !== avant.ids){
+      activeSlide = avant.surLangue ? slideOfLang(activeIndex)
+                                    : Math.min(activeSlide, dashCount() - 1);
+      rebuildAll();
+    } else {
+      renderAllSlides();
+    }
+    setActive(activeSlide);
+  }
+
+  // Au milieu d'une saisie, on n'apporte rien : ça attendra quelques
+  // secondes. (La même prudence que la mise à jour de l'appli, plus bas.)
+  function occupe(){
+    if(anyOverlayOpen() || levelScreen.classList.contains('open') || planOpen || onNewPage) return true;
+    const a = document.activeElement;
+    return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+  }
+
+  function srvPlusTard(ms){
+    clearTimeout(srvT);
+    srvT = setTimeout(() => srvSync(false), ms);
+  }
+
   async function srvSync(manuel){
     const base = srvAdresse();
     if(!base){ if(manuel) srvDit('Aucune adresse : le serveur est désactivé.', true); return false; }
-    if(srvEnCours) return false;
+    if(srvEnCours){ srvEncore = true; return false; }
+    if(!manuel && occupe()){ srvPlusTard(3000); return false; }
     srvEnCours = true;
+    clearTimeout(srvT);
+    let reussi = false;
     if(manuel) srvDit('Je parle au PC…');
     try{
-      const r = await fetch(base + '/donnees', { cache:'no-store' });
-      if(!r.ok) throw new Error('le PC a répondu ' + r.status);
-      const recu = await r.json();
-      if(Array.isArray(recu.languages) && recu.languages.length)
-        mergeLanguages(recu.languages.map(makeLang));
-      saveData();
-      const envoi = await fetch(base + '/donnees', {
-        method:'PUT', headers:{ 'content-type':'application/json' },
-        body: JSON.stringify({ app:EXPORT_APP, version:2, languages: state.languages }),
-      });
-      if(!envoi.ok) throw new Error('envoi refusé (' + envoi.status + ')');
-      renderAllSlides();
+      for(let essai = 0; ; essai++){
+        const r = await srvFetch(base + '/donnees');
+        if(!r.ok) throw new Error('le PC a répondu ' + r.status);
+        const recu = await r.json();
+        // Une saisie faite pendant l'aller-retour reçoit sa date AVANT la
+        // fusion : sinon on la prendrait pour ce que le PC vient d'apporter.
+        estampille();
+        srvSale = false;
+        const actif = state.languages[activeIndex] || {};
+        const avant = { id: actif.id, nom: actif.name, ids: state.languages.map(l => l.id).join(','),
+                        surLangue: !!(slides[activeSlide] && slides[activeSlide].kind === 'lang') };
+        const avantCanon = canon(donnees());
+        fusionne(recu);
+        instantane = photo();          // ce qui arrive n'est pas une modification d'ici
+        persiste();
+        if(canon(donnees()) !== avantCanon) montreRecu(avant);
+        // Le PC a déjà exactement ça : rien à lui renvoyer.
+        if(canon(donnees()) === canon(donneesDe(recu))){ srvMajVue = recu.maj || 0; break; }
+        const envoi = await srvFetch(base + '/donnees', {
+          method:'PUT', headers:{ 'content-type':'application/json' },
+          body: JSON.stringify(Object.assign({ app:EXPORT_APP, version:2, base: recu.maj || 0 }, donnees())),
+        });
+        // Quelqu'un a écrit entre notre lecture et notre envoi : on relit.
+        if(envoi.status === 409 && essai < 3) continue;
+        if(!envoi.ok) throw new Error('envoi refusé (' + envoi.status + ')');
+        const rep = await envoi.json().catch(() => ({}));
+        srvMajVue = rep.maj || null;
+        break;
+      }
+      reussi = true;
       updateSaveLine();
       srvDit('À jour avec le PC — ' + new Date().toLocaleTimeString('fr-CA',
         { hour:'2-digit', minute:'2-digit' }));
@@ -1835,18 +2115,41 @@
     }catch(err){
       // Hors de la maison, le PC ne répond pas : c'est la situation
       // NORMALE, pas une panne. On ne le dit que si on l'a demandé.
-      if(manuel) srvDit('Le PC ne répond pas — ' + err.message, true);
+      srvSale = true;
+      if(manuel) srvDit('Le PC ne répond pas — ' + (err.name === 'AbortError' ? 'trop long' : err.message), true);
       else srvDit('');
       return false;
-    }finally{ srvEnCours = false; }
+    }finally{
+      srvEnCours = false;
+      // Une saisie arrivée pendant la synchro part tout de suite après.
+      // Après un échec, non : le coup d'œil régulier réessaiera.
+      if(reussi && (srvEncore || srvSale)) srvPlusTard(500);
+      srvEncore = false;
+    }
   }
 
   // Après une modification. Sans précipitation : on tape une durée en
   // plusieurs chiffres, et chaque chiffre enregistre.
   function srvBientot(){
-    if(srvEnCours || !srvAdresse()) return;
-    clearTimeout(srvT);
-    srvT = setTimeout(() => srvSync(false), 4000);
+    if(!srvAdresse()) return;
+    srvPlusTard(2500);
+  }
+
+  // Le coup d'œil : le PC a-t-il du neuf ? Une petite question (`health`,
+  // qui donne la date de son fichier) plutôt que tout le fichier.
+  async function srvGuette(){
+    const base = srvAdresse();
+    if(!base || srvEnCours || document.hidden) return;
+    const maintenant = Date.now();
+    if(maintenant - srvGuetteA < 1500) return;
+    srvGuetteA = maintenant;
+    if(srvSale || srvMajVue === null) return srvSync(false);
+    try{
+      const r = await srvFetch(base + '/health');
+      if(!r.ok) return;
+      const h = await r.json();
+      if(h && h.maj !== srvMajVue) srvSync(false);
+    }catch(_){}
   }
 
   /* ================= Sauvegarde et restauration ================= */
@@ -3536,9 +3839,13 @@
     champ.value = localStorage.getItem(SRV_KEY) || '';
     const retient = () => {
       const v = champ.value.trim();
+      if(v === (localStorage.getItem(SRV_KEY) || '')) return;
       localStorage.setItem(SRV_KEY, v);
-      srvDit(v ? 'Adresse enregistrée.' : 'Serveur désactivé — tout reste dans ce navigateur.');
-      if(v) srvSync(true);
+      srvMajVue = null;
+      srvDit(v ? 'Adresse enregistrée.'
+         : srvIci ? 'Synchro automatique avec ce PC.'
+         : 'Serveur désactivé — tout reste dans ce navigateur.');
+      if(srvAdresse()) srvSync(true);
     };
     champ.addEventListener('change', retient);
     champ.addEventListener('blur', retient);
@@ -4086,14 +4393,47 @@
   setActive(0);            // l'appli s'ouvre sur le tableau de bord
   scheduleMidnight();
   // Le PC, s'il est là. En silence : hors de la maison il ne répond pas,
-  // et ce n'est pas une panne. Au retour — l'appli revient au premier plan
-  // — on réessaie, parce que c'est précisément le moment où l'on rentre.
-  if(srvAdresse()){
-    srvSync(false);
-    document.addEventListener('visibilitychange', () => {
-      if(!document.hidden) srvBientot();
-    });
-  }
+  // et ce n'est pas une panne. Puis il est guetté : au retour de l'appli
+  // au premier plan — c'est précisément le moment où l'on rentre, ou où
+  // l'on revient au hub —, et toutes les vingt secondes tant qu'on la
+  // regarde, pour voir arriver ce qu'on vient de noter ailleurs.
+  srvMontreReglage();
+  srvDetecte().then(() => { if(srvAdresse()) srvSync(false); });
+  document.addEventListener('visibilitychange', () => {
+    if(!document.hidden) return srvGuette();
+    // On quitte l'appli : ce qu'on vient de noter part maintenant, sans
+    // attendre la fin du délai — sur un téléphone, l'appli rangée peut
+    // dormir longtemps.
+    if(srvSale && srvAdresse() && !srvEnCours) srvSync(false);
+  });
+  window.addEventListener('focus', srvGuette);
+  window.addEventListener('pageshow', srvGuette);
+  // Dans la grande boîte du hub, la page ne quitte pas l'écran : le hub
+  // lui dit quand on la regarde de nouveau.
+  window.addEventListener('message', (e) => {
+    if(e.source === window.parent && e.data && e.data.type === 'hub:visibilite' && e.data.visible)
+      srvGuette();
+  });
+  setInterval(srvGuette, SRV_TIC);
+  // DEUX ONGLETS DE LA MÊME ADRESSE — la grande boîte du hub et un onglet
+  // de Chrome, par exemple — partagent un seul stockage, mais chacun garde
+  // ses données en mémoire : le dernier qui enregistrait effaçait ce que
+  // l'autre venait d'écrire. L'autre onglet est donc traité comme un
+  // appareil de plus : ce qu'il écrit se fusionne ici, avec les mêmes dates.
+  window.addEventListener('storage', (e) => {
+    if(e.key !== STORAGE_KEY || !e.newValue) return;
+    let recu;
+    try{ recu = JSON.parse(e.newValue); }catch(_){ return; }
+    if(!recu || !Array.isArray(recu.languages)) return;
+    estampille();
+    const actif = state.languages[activeIndex] || {};
+    const avant = { id: actif.id, nom: actif.name, ids: state.languages.map(l => l.id).join(','),
+                    surLangue: !!(slides[activeSlide] && slides[activeSlide].kind === 'lang') };
+    const avantCanon = canon(donnees());
+    fusionne(recu);
+    instantane = photo();
+    if(canon(donnees()) !== avantCanon && !occupe()) montreRecu(avant);
+  });
 })();
 </script>
 </body>
