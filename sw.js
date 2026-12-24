@@ -1,5 +1,7 @@
 /* Service worker : l'appli s'ouvre tout de suite, et se met à jour derrière. */
-const CACHE = 'suivi-input-v2';
+// v3 : la v2 gardait aussi les réponses du serveur du PC (voir plus bas) ;
+// changer de nom purge ces vieilles copies à l'activation.
+const CACHE = 'suivi-input-v3';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -63,6 +65,16 @@ self.addEventListener('fetch', (e) => {
     );
     return;
   }
+
+  // LES FICHIERS DE L'APPLI, ET EUX SEULS. Ce qui n'est pas dans ASSETS
+  // passe tout droit au réseau, sans copie : les questions au serveur du
+  // PC surtout — `donnees` et `health`. Le cache les gardait, et l'appli
+  // relisait sans fin la première réponse : elle ne voyait jamais ce que
+  // l'autre appareil venait d'envoyer, et ses propres envois étaient
+  // refusés comme fondés sur une vieille version.
+  const u = new URL(req.url);
+  const fichiers = ASSETS.map(a => new URL(a, self.registration.scope));
+  if(!fichiers.some(f => f.origin === u.origin && f.pathname === u.pathname)) return;
 
   // Le reste : le cache d'abord, le réseau ensuite.
   e.respondWith(
